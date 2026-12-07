@@ -1,58 +1,201 @@
 package chain
 
 import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/btcsuite/websocket"
+	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
-	"github.com/pearl-research-labs/pearl/node/rpcclient"
+	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/stretchr/testify/require"
 )
 
-// TestValidateConfig checks the `validate` method on the RPCClientConfig
-// behaves as expected.
-func TestValidateConfig(t *testing.T) {
+// unconnectedRPCClient returns a pearld chain client that was never connected.
+func unconnectedRPCClient(t *testing.T) *RPCClient {
+	t.Helper()
+
+	client, err := NewRPCClient(&chaincfg.SimNetParams, "127.0.0.1:1", "user", "pass", nil, true, 0)
+	require.NoError(t, err)
+
+	return client
+}
+
+// disconnectedRPCClient returns a pearld chain client that connected to a websocket server which has since gone
+// away. Such a client queues every request until it reconnects, which never happens here.
+func disconnectedRPCClient(t *testing.T) *RPCClient {
+	t.Helper()
+
+	upgrader := websocket.Upgrader{}
+	conns := make(chan *websocket.Conn, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err == nil {
+			conns <- conn
+		}
+	}))
+
+	host := strings.TrimPrefix(server.URL, "http://")
+	client, err := NewRPCClient(&chaincfg.SimNetParams, host, "user", "pass", nil, true, 1)
+	require.NoError(t, err)
+	require.NoError(t, client.Connect(1))
+	t.Cleanup(client.Stop)
+
+	// Stop listening before dropping the connection, so the client cannot reconnect.
+	conn := <-conns
+	server.Close()
+	require.NoError(t, conn.Close())
+	require.Eventually(t, client.Disconnected, 10*time.Second, time.Millisecond)
+
+	return client
+}
+
+// TestRPCClientGetBlockHeight pins that GetBlockHeight asks pearld for the block's header and answers with its height,
+// and with pearld's error for a block pearld does not know.
+func TestRPCClientGetBlockHeight(t *testing.T) {
 	t.Parallel()
 
-	rt := require.New(t)
+	known := chainhash.Hash{1}
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			var request btcjson.Request
+			if err := conn.ReadJSON(&request); err != nil {
+				return
+			}
+			var hash string
+			if request.Method != "getblockheader" || json.Unmarshal(request.Params[0], &hash) != nil {
+				return
+			}
+			response := btcjson.Response{ID: &request.ID}
+			if hash == known.String() {
+				response.Result = json.RawMessage(`{"hash":"` + hash + `","height":42}`)
+			} else {
+				response.Error = &btcjson.RPCError{Code: btcjson.ErrRPCBlockNotFound, Message: "Block not found"}
+			}
+			if err := conn.WriteJSON(response); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
 
-	// ReconnectAttempts must be positive.
-	cfg := &RPCClientConfig{
-		ReconnectAttempts: -1,
+	client, err := NewRPCClient(&chaincfg.SimNetParams, strings.TrimPrefix(server.URL, "http://"), "user", "pass",
+		nil, true, 1)
+	require.NoError(t, err)
+	require.NoError(t, client.Connect(1))
+	t.Cleanup(client.Stop)
+
+	height, err := client.GetBlockHeight(&known)
+	require.NoError(t, err)
+	require.Equal(t, int32(42), height)
+
+	_, err = client.GetBlockHeight(&chainhash.Hash{2})
+	require.Equal(t, &btcjson.RPCError{Code: btcjson.ErrRPCBlockNotFound, Message: "Block not found"}, err)
+}
+
+// mapRPCErrPromptly calls client.MapRPCErr and fails the test if it does not return within maxDur.
+func mapRPCErrPromptly(t *testing.T, client *RPCClient, rpcErr error) error {
+	t.Helper()
+
+	result := make(chan error, 1)
+	go func() {
+		result <- client.MapRPCErr(rpcErr)
+	}()
+
+	select {
+	case err := <-result:
+		return err
+	case <-time.After(maxDur):
+		t.Fatalf("MapRPCErr(%q) did not return within %v", rpcErr, maxDur)
+		return nil
 	}
-	rt.ErrorContains(cfg.validate(), "reconnectAttempts")
+}
 
-	// Must specify a chain params.
-	cfg = &RPCClientConfig{
-		ReconnectAttempts: 1,
+// TestRPCClientMapRPCErrKnown checks that pearld error strings map to their errors, with dashes in either the key or
+// the error text treated as spaces.
+func TestRPCClientMapRPCErrKnown(t *testing.T) {
+	t.Parallel()
+
+	client := unconnectedRPCClient(t)
+
+	tests := []struct {
+		rpcErr  string
+		wantErr error
+	}{
+		{"-26: TX rejected: transaction already exists in blockchain", ErrTxAlreadyConfirmed},
+		{"already have transaction in mempool", ErrTxAlreadyInMempool},
+		{"output 0 referenced from transaction abc either does not exist or has already been spent",
+			ErrMissingInputs},
+		{"missing-inputs", ErrMissingInputs},
+		{"missing inputs", ErrMissingInputs},
+		{"max fee exceeded", ErrMaxFeeExceeded},
 	}
-	rt.ErrorContains(cfg.validate(), "chain params")
 
-	// Must specify a connection config.
-	cfg = &RPCClientConfig{
-		ReconnectAttempts: 1,
-		Chain:             &chaincfg.Params{},
+	for _, tc := range tests {
+		err := mapRPCErrPromptly(t, client, errors.New(tc.rpcErr))
+		require.ErrorIs(t, err, tc.wantErr, tc.rpcErr)
 	}
-	rt.ErrorContains(cfg.validate(), "conn config")
+}
 
-	// Must specify a certificate when using TLS.
-	cfg = &RPCClientConfig{
-		ReconnectAttempts: 1,
-		Chain:             &chaincfg.Params{},
-		Conn:              &rpcclient.ConnConfig{},
+// TestRPCClientMapRPCErrUnmatched checks that an error no pearld string matches comes back wrapping ErrUndefined
+// with its original text and nothing else, at once, whether the client was never connected or lost its connection.
+func TestRPCClientMapRPCErrUnmatched(t *testing.T) {
+	t.Parallel()
+
+	clients := []struct {
+		name   string
+		client func(*testing.T) *RPCClient
+	}{
+		{"never connected", unconnectedRPCClient},
+		{"disconnected", disconnectedRPCClient},
 	}
-	rt.ErrorContains(cfg.validate(), "certs")
 
-	// Validate config.
-	cfg = &RPCClientConfig{
-		ReconnectAttempts: 1,
-		Chain:             &chaincfg.Params{},
-		Conn: &rpcclient.ConnConfig{
-			DisableTLS: true,
-		},
+	for _, tc := range clients {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			rpcErr := errors.New("some error pearld has no string for")
+			err := mapRPCErrPromptly(t, tc.client(t), rpcErr)
+			require.ErrorIs(t, err, ErrUndefined)
+			require.EqualError(t, err, "undefined: some error pearld has no string for")
+		})
 	}
-	rt.NoError(cfg.validate())
+}
 
-	// When a nil config is provided, it should return an error.
-	_, err := NewRPCClientWithConfig(nil)
-	rt.ErrorContains(err, "missing rpc config")
+// TestMapRPCErrPre2402Strings checks that the reject strings only PearldErrMapPre2402 holds are mapped for SPV
+// peers but not for pearld.
+func TestMapRPCErrPre2402Strings(t *testing.T) {
+	t.Parallel()
+
+	rpcClient := unconnectedRPCClient(t)
+	neutrinoClient := &NeutrinoClient{}
+
+	tests := []struct {
+		rpcErr  string
+		wantErr error
+	}{
+		{"transaction abc already spent by transaction def in the memory pool", ErrMempoolConflict},
+		{"replacement transaction abc evicts more transactions than permitted: max is 100", ErrTooManyReplacements},
+	}
+
+	for _, tc := range tests {
+		rpcErr := errors.New(tc.rpcErr)
+
+		err := mapRPCErrPromptly(t, rpcClient, rpcErr)
+		require.ErrorIs(t, err, ErrUndefined, tc.rpcErr)
+		require.NotErrorIs(t, err, tc.wantErr, tc.rpcErr)
+
+		require.ErrorIs(t, neutrinoClient.MapRPCErr(rpcErr), tc.wantErr, tc.rpcErr)
+	}
 }

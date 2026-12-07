@@ -68,6 +68,37 @@ func TestNeutrinoClientSendRawTransactionVerdicts(t *testing.T) {
 	}
 }
 
+// heightChainService is a mockChainService that knows the height of one block.
+type heightChainService struct {
+	*mockChainService
+
+	hash   chainhash.Hash
+	height int32
+}
+
+func (m *heightChainService) GetBlockHeight(hash *chainhash.Hash) (int32, error) {
+	if *hash != m.hash {
+		return 0, errNotImplemented
+	}
+	return m.height, nil
+}
+
+// TestNeutrinoClientGetBlockHeight pins that GetBlockHeight answers with the chain service's height for the hash, and
+// with its error for a hash it does not know.
+func TestNeutrinoClientGetBlockHeight(t *testing.T) {
+	t.Parallel()
+
+	nc := newMockNeutrinoClient()
+	nc.CS = &heightChainService{mockChainService: &mockChainService{}, hash: chainhash.Hash{1}, height: 42}
+
+	height, err := nc.GetBlockHeight(&chainhash.Hash{1})
+	require.NoError(t, err)
+	require.Equal(t, int32(42), height)
+
+	_, err = nc.GetBlockHeight(&chainhash.Hash{2})
+	require.ErrorIs(t, err, errNotImplemented)
+}
+
 // TestNeutrinoClientSequentialStartStop ensures that the client
 // can sequentially Start and Stop without errors or races.
 func TestNeutrinoClientSequentialStartStop(t *testing.T) {
@@ -336,4 +367,58 @@ func TestNeutrinoClientBlockStampTracksChainService(t *testing.T) {
 	nc.WaitForShutdown()
 	_, err = nc.BlockStamp()
 	require.ErrorContains(t, err, "disconnected")
+}
+
+// failingChainService is a mock chain service whose best block lookup fails while bestBlockErr is set.
+type failingChainService struct {
+	mockChainService
+	bestBlockErr error
+}
+
+func (f *failingChainService) BestBlock() (*headerfs.BlockStamp, error) {
+	if f.bestBlockErr != nil {
+		return nil, f.bestBlockErr
+	}
+	return f.mockChainService.BestBlock()
+}
+
+// TestNeutrinoClientRescanFailsBeforeStart checks that a rescan which fails before its goroutine is started leaves
+// the client able to rescan again and to watch addresses. The wallet retries a failed rescan, so a client left
+// marked as scanning with no rescan object would be used by that retry.
+func TestNeutrinoClientRescanFailsBeforeStart(t *testing.T) {
+	cs := &failingChainService{bestBlockErr: errNotImplemented}
+	nc := newMockNeutrinoClient()
+	nc.CS = cs
+	require.NoError(t, nc.Start(t.Context()))
+	t.Cleanup(func() {
+		nc.Stop()
+		nc.WaitForShutdown()
+	})
+
+	// The mock chain service's tip is an empty header, so any other start hash skips the "already caught up" path.
+	startHash := chainhash.Hash{1}
+	scanning := func() bool {
+		nc.clientMtx.Lock()
+		defer nc.clientMtx.Unlock()
+		return nc.scanning
+	}
+
+	// Twice: once from the idle state, and once more as the wallet's retry would.
+	for range 2 {
+		require.ErrorIs(t, nc.Rescan(&startHash, nil, nil), errNotImplemented)
+		require.False(t, scanning())
+	}
+
+	// With no rescan running, watching an address starts one.
+	require.NoError(t, nc.NotifyReceived(nil))
+	require.True(t, scanning())
+
+	// A failed restart of a running rescan is recovered from in the same way.
+	require.ErrorIs(t, nc.Rescan(&startHash, nil, nil), errNotImplemented)
+	require.False(t, scanning())
+
+	cs.bestBlockErr = nil
+	require.NoError(t, nc.Rescan(&startHash, nil, nil))
+	require.True(t, scanning())
+	require.NoError(t, nc.NotifyReceived(nil))
 }

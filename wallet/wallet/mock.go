@@ -5,7 +5,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
@@ -48,6 +47,10 @@ func (m *mockChainClient) GetBlockHash(int64) (*chainhash.Hash, error) {
 func (m *mockChainClient) GetBlockHeader(*chainhash.Hash) (*wire.BlockHeader,
 	error) {
 	return m.getBlockHeader, nil
+}
+
+func (m *mockChainClient) GetBlockHeight(*chainhash.Hash) (int32, error) {
+	return 0, errors.New("not implemented")
 }
 
 func (m *mockChainClient) IsCurrent() bool {
@@ -95,18 +98,4 @@ func (m *mockChainClient) BackEnd() string {
 
 func (m *mockChainClient) SyncProgress() (*chain.SyncProgress, error) {
 	return nil, errors.New("not supported")
-}
-
-// TestMempoolAcceptCmd returns result of mempool acceptance tests indicating
-// if raw transaction(s) would be accepted by mempool.
-//
-// NOTE: This is part of the chain.Interface interface.
-func (m *mockChainClient) TestMempoolAccept(txns []*wire.MsgTx,
-	maxFeeRate float64) ([]*btcjson.TestMempoolAcceptResult, error) {
-
-	return nil, nil
-}
-
-func (m *mockChainClient) MapRPCErr(err error) error {
-	return nil
 }
