@@ -1,0 +1,49 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      UPSTREAM_URL: https://github.com/pearl-research-labs/pearl.git
+      HOST_BRANCH: address-review-touch-less-code
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT || github.token }}
+
+      - name: Fetch upstream branches and tags
+        run: |
+          git remote add upstream "$UPSTREAM_URL" 2>/dev/null || git remote set-url upstream "$UPSTREAM_URL"
+          git fetch --prune upstream "+refs/heads/*:refs/remotes/upstream/*"
+          git fetch --tags --force upstream
+
+      - name: Push branches and tags to origin
+        run: |
+          git fetch --prune origin "+refs/heads/*:refs/remotes/origin/*"
+          for ref in $(git for-each-ref --format='%(refname:short)' refs/remotes/upstream); do
+            branch="${ref#upstream/}"
+            if [ "$branch" = "HEAD" ] || [ "$branch" = "$HOST_BRANCH" ]; then
+              continue
+            fi
+            upstream_sha=$(git rev-parse "$ref")
+            origin_sha=$(git rev-parse --verify "refs/remotes/origin/$branch" 2>/dev/null || true)
+            if [ "$upstream_sha" != "$origin_sha" ]; then
+              echo "Syncing branch $branch ($origin_sha -> $upstream_sha)"
+              git push --force origin "$ref:refs/heads/$branch"
+            fi
+          done
+          git push --tags --force origin
