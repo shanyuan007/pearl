@@ -35,7 +35,7 @@ dev = [
     "miner-base",
     # Merkle-tree oracle used by tensor-hash tests.
     "py-pearl-mining>=0.2.0",
-    "pytest>=7.0.0",
+    "pytest>=9.2.0",
     "pytest-xdist>=3.0.0",
     "ruff>=0.7.0",
 ]
